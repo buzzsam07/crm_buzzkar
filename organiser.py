@@ -112,7 +112,7 @@ def sync_calendar(tid):
     with st.spinner("Updating calendar..."):
         result = gcal.safe_sync(tid)
     if result and (result.startswith("error") or "no calendar" in result):
-        return f" ⚠️ Calendar not updated ({result})"
+        return f" ⚠️ Calendar: {result}"
     return ""
 
 
@@ -125,15 +125,18 @@ def table_view(df):
     if df.empty:
         st.info("Nothing here.")
         return
-    show = df[["id", "title", "client", "priority", "status", "assignee", "due_date"]].copy()
-    show["due_date"] = show["due_date"].dt.strftime("%d %b %Y").fillna("—")
+    show = df[["id", "title", "client", "priority", "status", "assignees"]].copy()
+    show["due"] = [
+        "—" if pd.isna(d) else db.fmt_due(d, None if pd.isna(tm) else tm)
+        for d, tm in zip(df["due_date"], df["due_time"])
+    ]
     st.dataframe(show, use_container_width=True, hide_index=True)
 
 
 def pick_ticket(df, key):
     if df.empty:
         return None
-    options = {f"#{r.id} {ICON[r.priority]} {r.title}  —  {r.assignee} [{r.status}]": int(r.id)
+    options = {f"#{r.id} {ICON[r.priority]} {r.title}  —  {r.assignees} [{r.status}]": int(r.id)
                for r in df.itertuples()}
     return options[st.selectbox("Open a ticket", list(options), key=key)]
 
@@ -142,27 +145,33 @@ def ticket_panel(tid, prefix):
     t = db.get_ticket(tid)
     st.divider()
     st.subheader(f"#{t['id']} · {t['title']}")
-    due = t["due_date"].strftime("%d %b %Y") if t["due_date"] else "no due date"
-    on_cal = " · 📅 on calendar" if t["gcal_event_id"] else ""
+    due = db.fmt_due(t["due_date"], t["due_time"]) if t["due_date"] else "no due date"
+    people = ", ".join(t["assignees"]) or "nobody"
+    on_cal = " · 📅 on calendar" if t["on_calendar"] else ""
     st.caption(f"{ICON[t['priority']]} {t['priority']} · {t['client'] or 'No client'} · "
-               f"{t['category']} · due {due} · created by {t['created_by']}{on_cal}")
+               f"{t['category']} · due {due} · for {people} · created by {t['created_by']}{on_cal}")
     st.write(t["description"] or "_No description_")
 
-    c1, c2, c3, c4 = st.columns([2, 2, 2, 1])
-    status = c1.selectbox("Status", STATUSES, index=STATUSES.index(t["status"]), key=f"{prefix}_st_{tid}")
-    names = team if t["assignee"] in team else team + [t["assignee"]]
-    assignee = c2.selectbox("Assignee", names, index=names.index(t["assignee"]), key=f"{prefix}_as_{tid}")
-    due_val = c3.date_input("Due date", value=t["due_date"], key=f"{prefix}_due_{tid}")
-    c4.write("")
-    c4.write("")
-    if c4.button("Save", key=f"{prefix}_save_{tid}"):
-        db.set_status(tid, status, me)
-        db.set_assignee(tid, assignee, me)
-        db.set_due_date(tid, due_val, me)
-        warn = sync_calendar(tid)
-        if warn:
-            st.session_state["flash"] = f"Saved.{warn}"
-        st.rerun()
+    r1a, r1b = st.columns([1, 2])
+    status = r1a.selectbox("Status", STATUSES, index=STATUSES.index(t["status"]), key=f"{prefix}_st_{tid}")
+    names = sorted(set(team) | set(t["assignees"]))
+    chosen = r1b.multiselect("Assigned to", names, default=t["assignees"], key=f"{prefix}_as_{tid}")
+    r2a, r2b, r2c = st.columns([2, 2, 1])
+    due_val = r2a.date_input("Due date", value=t["due_date"], key=f"{prefix}_due_{tid}")
+    time_val = r2b.time_input("Due time (optional)", value=t["due_time"], step=300, key=f"{prefix}_time_{tid}")
+    r2c.write("")
+    r2c.write("")
+    if r2c.button("Save", key=f"{prefix}_save_{tid}"):
+        if not chosen:
+            st.error("Assign the ticket to at least one person.")
+        else:
+            db.set_status(tid, status, me)
+            db.set_assignees(tid, chosen, me)
+            db.set_due_date(tid, due_val, time_val, me)
+            warn = sync_calendar(tid)
+            if warn:
+                st.session_state["flash"] = f"Saved.{warn}"
+            st.rerun()
 
     if t["status"] != "Closed":
         if st.button("✅ Close ticket", key=f"{prefix}_close_{tid}", type="primary"):
@@ -204,11 +213,12 @@ with tab_mine:
 with tab_all:
     df = db.list_tickets()
     f1, f2, f3 = st.columns(3)
-    who = f1.multiselect("Assignee", team)
+    who = f1.multiselect("Person", team)
     stat = f2.multiselect("Status", STATUSES, default=["Open", "In Progress", "In Review"])
     search = f3.text_input("Search title / client")
     if who:
-        df = df[df["assignee"].isin(who)]
+        keep = [any(n in people for n in who) for people in df["assignee_list"]]
+        df = df[pd.Series(keep, index=df.index, dtype=bool)]
     if stat:
         df = df[df["status"].isin(stat)]
     if search:
@@ -227,16 +237,20 @@ with tab_new:
         client = c1.text_input("Client / Project")
         category = c2.selectbox("Category", CATEGORIES)
         priority = c3.selectbox("Priority", PRIORITIES, index=1)
-        assignee = c1.selectbox("Assign to", team, index=team.index(me) if me in team else 0)
+        assignees = c1.multiselect("Assign to (one or more)", team, default=[me] if me in team else [])
         due = c2.date_input("Due date (optional)", value=None)
+        due_time = c3.time_input("Due time (optional)", value=None, step=300)
         if st.form_submit_button("Create ticket"):
             if not title.strip():
                 st.error("Give the ticket a title.")
+            elif not assignees:
+                st.error("Assign the ticket to at least one person.")
             else:
                 new_id = db.create_ticket(title.strip(), description.strip(), client.strip(),
-                                          category, priority, assignee, me, due)
+                                          category, priority, assignees, me, due, due_time)
                 warn = sync_calendar(new_id)
-                st.session_state["flash"] = f"Ticket #{new_id} created and assigned to {assignee}.{warn}"
+                st.session_state["flash"] = (
+                    f"Ticket #{new_id} created and assigned to {', '.join(assignees)}.{warn}")
                 st.rerun()
 
 if is_admin:
@@ -246,7 +260,8 @@ if is_admin:
             st.info("No tickets yet.")
         else:
             open_df = df[df["status"] != "Closed"]
-            overdue = open_df[open_df["due_date"] < pd.Timestamp.today().normalize()]
+            now_ist = pd.Timestamp.now(tz="Asia/Kolkata").tz_localize(None)
+            overdue = open_df[open_df["due_at"] < now_ist]
             closed_week = df[df["closed_at"] >= pd.Timestamp.now(tz="UTC") - pd.Timedelta(days=7)]
 
             m1, m2, m3 = st.columns(3)
@@ -256,14 +271,14 @@ if is_admin:
 
             if not open_df.empty:
                 st.subheader("Open tickets by person")
-                st.bar_chart(open_df.groupby("assignee").size())
+                st.bar_chart(open_df.explode("assignee_list").groupby("assignee_list").size())
             if not overdue.empty:
                 st.subheader("⚠️ Overdue")
                 table_view(overdue)
 
             st.subheader("Hours logged by person")
             st.dataframe(db.hours_by_person(), use_container_width=True, hide_index=True)
-            st.download_button("Download all tickets (CSV)", df.to_csv(index=False),
+            st.download_button("Download all tickets (CSV)", df.drop(columns=["assignee_list", "due_at"]).to_csv(index=False),
                                "tickets.csv", "text/csv")
 
         st.divider()
