@@ -9,10 +9,10 @@ import streamlit as st
 
 import db
 import gcal
+import sheet_import
 
-CATEGORIES = ["Content/Copy", "Design", "Video", "Meta Ads", "Google Ads",
-              "SEO", "Client call/Meeting", "Research", "Admin", "Other"]
-PRIORITIES = ["Low", "Medium", "High", "Urgent"]
+CATEGORIES = db.CATEGORIES
+PRIORITIES = db.PRIORITIES
 STATUSES = ["Open", "In Progress", "In Review", "Closed"]
 ICON = {"Low": "🟢", "Medium": "🟡", "High": "🟠", "Urgent": "🔴"}
 IST = ZoneInfo("Asia/Kolkata")
@@ -354,6 +354,30 @@ if is_admin:
                 st.caption("If a share email doesn't arrive, send the person their add-calendar link:")
                 for name, url in links:
                     st.code(f"{name}: {url}", language=None)
+
+        st.divider()
+        st.subheader("Google Sheet intake")
+        if not sheet_import.is_configured():
+            st.info("Not connected yet. Add TICKET_SHEET_ID in Secrets to switch on creating tickets from a Google Sheet.")
+        else:
+            st.caption(f"Share the sheet with {gcal.robot_email()} as an Editor, and switch on the Google Sheets API "
+                       "in the same Google project. New rows become tickets; rows with a Ticket # are skipped.")
+            st.link_button("Open the sheet", sheet_import.sheet_url())
+            q1, q2 = st.columns(2)
+            if q1.button("1. Set up sheet (headers & dropdowns)"):
+                with st.spinner("Setting up the sheet..."):
+                    try:
+                        st.session_state["flash"] = sheet_import.prepare_sheet()
+                    except Exception as e:
+                        st.session_state["flash"] = f"⚠️ Sheet setup failed: {sheet_import.friendly(e)}"
+                st.rerun()
+            if q2.button("2. Import new rows now"):
+                with st.spinner("Importing..."):
+                    try:
+                        st.session_state["flash"] = sheet_import.summary(sheet_import.import_new_rows(created_by=me))
+                    except Exception as e:
+                        st.session_state["flash"] = f"⚠️ Import failed: {sheet_import.friendly(e)}"
+                st.rerun()
 
         if not df.empty:
             st.divider()

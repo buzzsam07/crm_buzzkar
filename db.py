@@ -1,6 +1,7 @@
 """Database + auth layer for the BuzzKar Organiser (Supabase / Postgres)."""
 import datetime as dt
 import os
+from contextlib import contextmanager
 
 import bcrypt
 import pandas as pd
@@ -8,6 +9,10 @@ import psycopg2
 import psycopg2.errors
 import psycopg2.extras
 import psycopg2.pool
+
+CATEGORIES = ["Content/Copy", "Design", "Video", "Meta Ads", "Google Ads",
+              "SEO", "Client call/Meeting", "Research", "Admin", "Other"]
+PRIORITIES = ["Low", "Medium", "High", "Urgent"]
 
 # Columns the ticket list query returns (assignees / due_at are added afterwards in pandas)
 _LIST_COLS = ["id", "title", "description", "client", "category", "priority", "status", "created_by",
@@ -149,6 +154,21 @@ def _exec(sql, params=(), fetch=None):
 
 def init_db():
     _exec(SCHEMA)
+
+
+@contextmanager
+def advisory_lock(key):
+    """Yields True if we got the lock (held until the block ends), False if someone else holds it.
+    Used so two imports can never run at once (e.g. the button and the hourly job)."""
+    conn = psycopg2.connect(_db_url(), connect_timeout=10)
+    conn.autocommit = True
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT pg_try_advisory_lock(%s)", (key,))
+            got = cur.fetchone()[0]
+        yield got
+    finally:
+        conn.close()  # closing the connection releases the lock
 
 
 # ---------- users & auth ----------

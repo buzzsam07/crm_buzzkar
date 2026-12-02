@@ -40,10 +40,21 @@ def is_configured():
     return bool(_secret("GOOGLE_SERVICE_ACCOUNT_JSON"))
 
 
-def _svc():
+def _creds(scopes):
     info = json.loads(_secret("GOOGLE_SERVICE_ACCOUNT_JSON"))
-    creds = service_account.Credentials.from_service_account_info(info, scopes=SCOPES)
-    return build("calendar", "v3", credentials=creds, cache_discovery=False)
+    return service_account.Credentials.from_service_account_info(info, scopes=scopes)
+
+
+def robot_email():
+    """The robot's email address (what calendars and sheets get shared with). None if not set up."""
+    try:
+        return json.loads(_secret("GOOGLE_SERVICE_ACCOUNT_JSON"))["client_email"]
+    except Exception:
+        return None
+
+
+def _svc():
+    return build("calendar", "v3", credentials=_creds(SCOPES), cache_discovery=False)
 
 
 # ---------- calendars ----------
